@@ -18,10 +18,15 @@ from sklearn.linear_model import Ridge
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
+try:
+    from fpdf import FPDF
+except Exception:  # pragma: no cover - handled in Reports tab for local installs
+    FPDF = None
+
 
 warnings.filterwarnings("ignore")
 
-APP_TITLE = "BIO Material Simulation V0.1"
+APP_TITLE = "BioMaterial Simulation Platform"
 DATA_DIR = Path(__file__).parent
 OPENAI_KEY_FILE = DATA_DIR / "openai_key.txt"
 
@@ -408,6 +413,22 @@ def inject_css() -> None:
             -webkit-text-fill-color: #05070a !important;
             opacity: 1 !important;
         }
+        [data-testid="stSidebar"] .stButton > button {
+            background: #ffffff !important;
+            color: #101820 !important;
+            border: 1px solid #9ed4c7 !important;
+            font-weight: 850 !important;
+        }
+        [data-testid="stSidebar"] .stButton > button p,
+        [data-testid="stSidebar"] .stButton > button span {
+            color: #101820 !important;
+            -webkit-text-fill-color: #101820 !important;
+            opacity: 1 !important;
+        }
+        [data-testid="stSidebar"] .stButton > button:hover {
+            background: #d7efe6 !important;
+            border-color: #0e7c66 !important;
+        }
         .decision-strip {
             display: grid;
             grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -691,6 +712,26 @@ def load_static_tables() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.D
     carbon = pd.read_csv(DATA_DIR / "material_carbon_static.csv")
     formulations["measured_property_value_numeric"] = pd.to_numeric(formulations["measured_property_value"], errors="coerce")
     return formulations, materials, cost, carbon
+
+
+@st.cache_data
+def load_research_source_table() -> pd.DataFrame:
+    excel_path = DATA_DIR / "Elicit - Natural Fiber Bio-Based Composite Data Sources - readable table.xlsx"
+    csv_path = DATA_DIR / "Elicit - Natural Fiber Bio-Based Composite Data Sources.csv"
+    if excel_path.exists():
+        df = pd.read_excel(excel_path)
+    elif csv_path.exists():
+        df = pd.read_csv(csv_path)
+    else:
+        return pd.DataFrame()
+
+    df = df.copy()
+    df.columns = [str(col).strip() for col in df.columns]
+    access_cols = [col for col in df.columns if col.lower().strip() in {"accees", "access"}]
+    df = df.drop(columns=access_cols, errors="ignore")
+    for col in df.columns:
+        df[col] = df[col].fillna("").astype(str).str.strip()
+    return df
 
 
 @st.cache_resource
@@ -2283,16 +2324,898 @@ def render_header() -> None:
     )
 
 
+def parse_material_brief_enhanced(brief: str) -> dict[str, object]:
+    parsed = parse_material_brief(brief)
+    if not parsed.get("valid"):
+        return parsed
+
+    text = brief.lower()
+    constraints: dict[str, float] = {}
+    cost_match = re.search(r"(?:max(?:imum)?|under|below|less than|<=?)\s*\$?\s*(\d+(?:\.\d+)?)\s*(?:/kg|per kg|usd|dollars?)?", text)
+    carbon_match = re.search(
+        r"(?:max(?:imum)?|under|below|less than|<=?)\s*(\d+(?:\.\d+)?)\s*(?:kg\s*co2e|kgco2e|co2e|carbon)",
+        text,
+    )
+    if cost_match and contains_any(text, ["cost", "$", "usd", "price", "dollar"]):
+        constraints["max_cost"] = float(cost_match.group(1))
+    if carbon_match:
+        constraints["max_carbon"] = float(carbon_match.group(1))
+    parsed["constraints"] = constraints
+    return parsed
+
+
+def show_brief_input() -> tuple[dict[str, object] | None, bool]:
+    st.markdown("### Define your material need")
+    brief = st.text_area(
+        "Describe what you are trying to make",
+        height=120,
+        placeholder="Example: stiff, water-resistant food tray with low cost and low carbon.",
+        key="brief_lab_text",
+    )
+    if not brief:
+        return None, False
+
+    parsed = parse_material_brief_enhanced(brief)
+    if not parsed.get("valid"):
+        st.error(str(parsed.get("message", "Unrecognised requirement.")))
+        return None, False
+
+    constraints = parsed.get("constraints", {}) if isinstance(parsed.get("constraints"), dict) else {}
+    with st.expander("Review detected priorities and constraints", expanded=True):
+        c1, c2 = st.columns(2)
+        app_keys = list(APPLICATIONS.keys())
+        with c1:
+            application = st.selectbox(
+                "Application",
+                app_keys,
+                index=app_keys.index(str(parsed["application"])),
+                key="brief_lab_application",
+            )
+        subcategories = list(APPLICATIONS[application].keys())
+        parsed_subcategory = str(parsed.get("subcategory"))
+        with c2:
+            subcategory = st.selectbox(
+                "Product type",
+                subcategories,
+                index=subcategories.index(parsed_subcategory) if parsed_subcategory in subcategories else 0,
+                key="brief_lab_subcategory",
+            )
+
+        st.caption("Adjust priority sliders: 0 = ignore, 5 = critical.")
+        override = st.session_state.pop("brief_weight_override", None) if "brief_weight_override" in st.session_state else None
+        weights: dict[str, int] = {}
+        cols = st.columns(4)
+        for idx, priority in enumerate(APPLICATIONS[application][subcategory]):
+            default_weight = int((override or parsed["weights"]).get(priority, 3))
+            with cols[idx % 4]:
+                weights[priority] = st.slider(
+                    priority,
+                    0,
+                    5,
+                    max(0, min(5, default_weight)),
+                    key=f"brief_lab_{application}_{subcategory}_{priority}",
+                )
+
+        c3, c4 = st.columns(2)
+        with c3:
+            max_cost = st.number_input(
+                "Max cost ($/kg)",
+                min_value=0.0,
+                value=float(constraints.get("max_cost", 10.0)),
+                step=0.5,
+                key="brief_lab_max_cost",
+            )
+        with c4:
+            max_carbon = st.number_input(
+                "Max carbon (kgCO2e/kg)",
+                min_value=0.0,
+                value=float(constraints.get("max_carbon", 5.0)),
+                step=0.5,
+                key="brief_lab_max_carbon",
+            )
+
+        st.caption(f"Detected needs: {', '.join(parsed.get('requirements', []))}")
+
+    confirmed = {
+        "application": application,
+        "subcategory": subcategory,
+        "weights": weights,
+        "max_cost": max_cost,
+        "max_carbon": max_carbon,
+        "detected": parsed.get("requirements", []),
+    }
+    run = st.button("Generate ML recommendations", type="primary", use_container_width=True)
+    return confirmed, run
+
+
+def refine_buttons(current_weights: dict[str, int]) -> dict[str, int] | None:
+    st.markdown("**Refine your requirement:**")
+    cols = st.columns(4)
+    with cols[0]:
+        if st.button("Cheaper", use_container_width=True):
+            new = current_weights.copy()
+            new["Cost"] = min(5, new.get("Cost", 2) + 2)
+            return new
+    with cols[1]:
+        if st.button("More bio-based", use_container_width=True):
+            new = current_weights.copy()
+            new["Bio-based content"] = 5
+            new["Carbon footprint"] = min(5, new.get("Carbon footprint", 2) + 2)
+            return new
+    with cols[2]:
+        if st.button("Stronger", use_container_width=True):
+            new = current_weights.copy()
+            for key in ["Tensile strength", "Flexural strength", "Stiffness"]:
+                if key in new:
+                    new[key] = min(5, new[key] + 2)
+            return new
+    with cols[3]:
+        if st.button("Water resistant", use_container_width=True):
+            new = current_weights.copy()
+            for key in ["Water resistance", "Water absorption resistance", "Moisture barrier"]:
+                if key in new:
+                    new[key] = min(5, new[key] + 2)
+            return new
+    return None
+
+
+def candidate_record(
+    candidate: pd.Series,
+    predictions: pd.DataFrame,
+    estimate: dict[str, object],
+    source: str = "Brief Lab",
+) -> dict[str, object]:
+    record = candidate.to_dict()
+    record["predictions"] = predictions.copy()
+    record["cost"] = estimate.get("cost", np.nan)
+    record["carbon"] = estimate.get("carbon", np.nan)
+    record["estimated_cost_usd_kg"] = estimate.get("cost", record.get("estimated_cost_usd_kg", np.nan))
+    record["estimated_carbon_kgco2e_kg"] = estimate.get("carbon", record.get("estimated_carbon_kgco2e_kg", np.nan))
+    record["source"] = source
+    return record
+
+
+def run_brief_lab_screen(
+    confirmed: dict[str, object],
+    formulations: pd.DataFrame,
+    materials: pd.DataFrame,
+    bundles: dict[str, dict[str, object]],
+    cost: pd.DataFrame,
+    carbon: pd.DataFrame,
+) -> None:
+    weights = dict(confirmed["weights"])
+    candidates = build_candidates(formulations, str(confirmed["application"]), weights)
+    if candidates.empty:
+        st.warning("No candidate formulations found.")
+        return
+
+    ranked, pred_map, est_map, contrib_map = rank_candidates_ml_led(candidates, bundles, cost, carbon, weights)
+    max_cost = float(confirmed.get("max_cost", 0) or 0)
+    max_carbon = float(confirmed.get("max_carbon", 0) or 0)
+    if max_cost > 0:
+        ranked = ranked[ranked["estimated_cost_usd_kg"].isna() | (ranked["estimated_cost_usd_kg"] <= max_cost)]
+    if max_carbon > 0:
+        ranked = ranked[ranked["estimated_carbon_kgco2e_kg"].isna() | (ranked["estimated_carbon_kgco2e_kg"] <= max_carbon)]
+
+    if ranked.empty:
+        st.warning("No formulation meets all constraints. Try relaxing cost or carbon limits.")
+        return
+
+    top8 = ranked.head(8).reset_index(drop=True)
+    stored = []
+    for _, row in top8.iterrows():
+        fid = clean(row.get("formulation_id"))
+        stored.append(candidate_record(row, pred_map[fid], est_map[fid], "Brief Lab"))
+    st.session_state.last_recommendations = stored
+    st.session_state.last_predictions = stored[0]["predictions"]
+    st.session_state.last_estimate = {"cost": stored[0]["cost"], "carbon": stored[0]["carbon"]}
+    st.session_state.last_weights = weights
+
+    top = top8.iloc[0]
+    top_id = clean(top.get("formulation_id"))
+    predictions = pred_map[top_id]
+    estimate = est_map[top_id]
+    contributions = contrib_map[top_id]
+    recipe, processing_label, processing_detail = formulation_recipe(top, bundles, materials)
+    radar_df = radar_values(predictions, estimate["cost"], estimate["carbon"])
+
+    st.subheader(f"Top recommendation: {top['formulation_code']}")
+    st.caption(f"{confirmed['application']} / {confirmed['subcategory']} - nearest evidence: {top['source_paper_id']}")
+    st.info(recommendation_basis_text(predictions))
+    st.caption(requirement_response_summary(top8, contributions))
+    render_decision_strip(top, predictions, estimate)
+
+    chart_col, recipe_col = st.columns([0.38, 0.62])
+    with chart_col:
+        st.markdown("### Performance spider")
+        st.plotly_chart(radar_chart(radar_df), use_container_width=True)
+        m1, m2 = st.columns(2)
+        m1.metric("ML-led score", f"{top['final_score']:.1f}/100")
+        m2.metric("ML coverage", f"{predictions['prediction'].notna().sum()}/6")
+        m3, m4 = st.columns(2)
+        m3.metric("Cost", "N/A" if pd.isna(estimate["cost"]) else f"${estimate['cost']:.2f}/kg")
+        m4.metric("Carbon", "N/A" if pd.isna(estimate["carbon"]) else f"{estimate['carbon']:.2f} kgCO2e/kg")
+    with recipe_col:
+        render_recipe_card(recipe, processing_label, processing_detail)
+
+    new_weights = refine_buttons(weights)
+    if new_weights:
+        st.session_state.brief_weight_override = new_weights
+        st.rerun()
+
+    t1, t2 = st.columns([0.45, 0.55])
+    with t1:
+        st.markdown("### Requirement influence")
+        st.plotly_chart(priority_contribution_chart(contributions), use_container_width=True)
+    with t2:
+        st.markdown("### Alternative candidates")
+        st.dataframe(
+            top8[
+                [
+                    "formulation_code",
+                    "material_system",
+                    "final_score",
+                    "ml_score",
+                    "estimated_cost_usd_kg",
+                    "estimated_carbon_kgco2e_kg",
+                    "matched_priorities",
+                ]
+            ],
+            hide_index=True,
+            use_container_width=True,
+        )
+
+
+def design_studio(
+    bundles: dict[str, dict[str, object]],
+    formulations: pd.DataFrame,
+    materials: pd.DataFrame,
+    cost: pd.DataFrame,
+    carbon: pd.DataFrame,
+) -> None:
+    st.header("Design Studio")
+    st.markdown("Create a new bio-material formulation by specifying property targets or editing a known recipe.")
+    mode = st.radio("Mode", ["Target-driven design", "Start from a template"], horizontal=True)
+
+    if mode == "Target-driven design":
+        st.subheader("Enter performance targets")
+        c1, c2, c3 = st.columns(3)
+        targets = {}
+        with c1:
+            targets["tensile_strength"] = st.number_input("Tensile strength (MPa)", 0.0, 100.0, 35.0)
+            targets["impact_strength"] = st.number_input("Impact strength (kJ/m2)", 0.0, 10.0, 0.08)
+        with c2:
+            targets["water_absorption"] = st.number_input("Water absorption (%)", 0.0, 100.0, 25.0)
+            targets["storage_modulus"] = st.number_input("Storage modulus (MPa)", 0.0, 10000.0, 1500.0)
+        with c3:
+            targets["flexural_strength"] = st.number_input("Flexural strength (MPa)", 0.0, 100.0, 30.0)
+            targets["cost"] = st.number_input("Max cost ($/kg)", 0.0, 20.0, 4.0)
+
+        if st.button("Generate novel formulation", type="primary"):
+            weights = {"Tensile strength": 3, "Water resistance": 3, "Flexural strength": 3, "Cost": 2}
+            candidates = build_candidates(formulations, "Packaging", weights)
+            ranked, pred_map, est_map, _ = rank_candidates_ml_led(candidates, bundles, cost, carbon, weights)
+            if ranked.empty:
+                st.error("No base candidates available for generation.")
+                return
+            scored = []
+            for _, row in ranked.iterrows():
+                fid = clean(row.get("formulation_id"))
+                preds = pred_map[fid]
+                estimate = est_map[fid]
+                distance = 0.0
+                for prop in ["tensile_strength", "water_absorption", "flexural_strength", "impact_strength", "storage_modulus"]:
+                    value = prediction_value(preds, prop)
+                    if value is None:
+                        continue
+                    spec = MODEL_SPECS[prop]
+                    span = max(1.0, float(spec["range"][1] - spec["range"][0]))
+                    distance += abs(value - float(targets[prop])) / span
+                if not pd.isna(estimate["cost"]):
+                    distance += max(0.0, float(estimate["cost"]) - float(targets["cost"])) / 20
+                scored.append((distance, row, preds, estimate))
+            _, base, preds, estimate = sorted(scored, key=lambda item: item[0])[0]
+            generated_id = f"GEN-{len(st.session_state.generated_candidates) + 1}"
+            generated = candidate_record(base, preds, estimate, "Design Studio")
+            generated["formulation_id"] = generated_id
+            generated["formulation_code"] = generated_id
+            generated["source_paper_id"] = "GENERATED"
+            st.session_state.generated_candidates.append(generated)
+            st.success(f"Generated {generated_id} from the closest literature-backed formulation.")
+            st.plotly_chart(radar_chart(radar_values(preds, estimate["cost"], estimate["carbon"])), use_container_width=True)
+    else:
+        st.subheader("Start from a known bio-material recipe")
+        template_components = {
+            "PLA + 20% wood fiber": [("matrix", "PLA", 80.0), ("reinforcement", "wood", 20.0)],
+            "PHB + 10% lignin": [("matrix", "PHB", 90.0), ("additive", "lignin", 10.0)],
+            "Wood pulp + lignin": [("matrix", "wood pulp", 80.0), ("additive", "lignin", 20.0)],
+            "Epoxy + sisal fiber": [("matrix", "epoxy", 70.0), ("reinforcement", "sisal", 30.0)],
+        }
+        template = st.selectbox("Choose a template", list(template_components.keys()))
+        material_options_by_name = material_options(materials)
+        components = []
+        for idx, (role, name_hint, default_pct) in enumerate(template_components[template]):
+            match = next((option for option in material_options_by_name if name_hint.lower() in option.lower()), material_options_by_name[0])
+            c1, c2 = st.columns([0.7, 0.3])
+            with c1:
+                material = st.selectbox(f"{role_label(role)} material", material_options_by_name, index=material_options_by_name.index(match), key=f"template_mat_{idx}")
+            with c2:
+                wt = st.slider(f"{role_label(role)} wt%", 0.0, 100.0, default_pct, step=2.5, key=f"template_wt_{idx}")
+            components.append({"role": role, "material_id": material_id_from_option(material), "wt_percent": wt})
+        total = sum(float(item["wt_percent"]) for item in components)
+        if not math.isclose(total, 100.0, abs_tol=0.5):
+            st.warning(f"Composition sums to {total:g}%; adjust to 100% for a cleaner estimate.")
+        processing = st.selectbox(
+            "Processing route",
+            ["compression molding", "dual-screw extrusion and compression molding", "slurry mixing, dehydration, and hot pressing", "hot pressing"],
+        )
+        if st.button("Estimate properties", type="primary"):
+            feature_row = synthetic_feature_row(components, processing, "Packaging", "Food tray", materials)
+            predictions = predict_experiment(feature_row, bundles)
+            estimate = estimate_experiment_cost_carbon(components, cost, carbon)
+            recipe = experiment_recipe_items(components, materials)
+            top = pd.Series(
+                {
+                    "formulation_id": f"GEN-{len(st.session_state.generated_candidates) + 1}",
+                    "formulation_code": f"GEN-{len(st.session_state.generated_candidates) + 1}",
+                    "material_system": feature_row.get("material_system", "template formulation"),
+                    "source_paper_id": "TEMPLATE",
+                    "source_paper_title": "Design Studio template",
+                    "matched_priorities": "template estimate",
+                }
+            )
+            st.session_state.generated_candidates.append(candidate_record(top, predictions, estimate, "Template"))
+            render_recipe_card(recipe, processing_shortcut(processing), processing)
+            st.plotly_chart(radar_chart(radar_values(predictions, estimate["cost"], estimate["carbon"])), use_container_width=True)
+
+
+def render_custom_formulation_result(result: dict[str, object]) -> None:
+    candidate = result["candidate"]
+    predictions = result["predictions"]
+    estimate = result["estimate"]
+    recipe = result["recipe"]
+    processing = str(result["processing"])
+    application = str(result["application"])
+    subcategory = str(result["subcategory"])
+    contributions = result["contributions"]
+    assessment = result["assessment"]
+
+    if not isinstance(candidate, pd.Series):
+        candidate = pd.Series(candidate)
+    if not isinstance(predictions, pd.DataFrame):
+        predictions = pd.DataFrame(predictions)
+    if not isinstance(estimate, dict):
+        estimate = {"cost": np.nan, "carbon": np.nan, "coverage": "Estimate unavailable"}
+    if not isinstance(recipe, list):
+        recipe = []
+    if not isinstance(contributions, list):
+        contributions = []
+    if not isinstance(assessment, dict):
+        assessment = experiment_fit_assessment(predictions, estimate, application, subcategory)
+
+    st.success("Custom simulation saved to Compare.")
+    st.subheader(f"{candidate.get('formulation_code', 'CUSTOM')} - Custom Formulation")
+    st.caption(f"{application} / {subcategory} - {processing_shortcut(processing)}")
+    render_experiment_verdict(assessment)
+
+    summary_col, recipe_col = st.columns([0.4, 0.6])
+    with summary_col:
+        st.markdown("### Summary")
+        m1, m2 = st.columns(2)
+        m1.metric("ML estimate", f"{float(candidate.get('final_score', 0)):.1f}/100")
+        m2.metric("Coverage", f"{predictions['prediction'].notna().sum()}/6")
+        m3, m4 = st.columns(2)
+        m3.metric("Cost", "N/A" if pd.isna(estimate["cost"]) else f"${estimate['cost']:.2f}/kg")
+        m4.metric("Carbon", "N/A" if pd.isna(estimate["carbon"]) else f"{estimate['carbon']:.2f} kgCO2e/kg")
+        st.caption(str(estimate.get("coverage", "")))
+    with recipe_col:
+        render_recipe_card(recipe, processing_shortcut(processing), processing)
+
+    chart_a, chart_b = st.columns([0.42, 0.58])
+    with chart_a:
+        st.markdown("### Performance spider")
+        st.plotly_chart(radar_chart(radar_values(predictions, estimate["cost"], estimate["carbon"])), use_container_width=True)
+    with chart_b:
+        st.markdown("### Predicted properties")
+        st.plotly_chart(property_bar_chart(predictions), use_container_width=True)
+
+    score_a, score_b = st.columns([0.42, 0.58])
+    with score_a:
+        st.markdown("### Score breakdown")
+        st.plotly_chart(score_breakdown_chart(candidate), use_container_width=True)
+    with score_b:
+        st.markdown("### Requirement influence")
+        st.plotly_chart(priority_contribution_chart(contributions), use_container_width=True)
+
+    fit_a, fit_b = st.columns([0.48, 0.52])
+    with fit_a:
+        st.markdown("### Fit / not-fit matrix")
+        st.dataframe(fit_matrix(predictions, estimate), hide_index=True, use_container_width=True)
+    with fit_b:
+        st.markdown("### Suggested next experiments")
+        st.dataframe(suggested_experiment_variants(recipe, predictions), hide_index=True, use_container_width=True)
+
+
+def custom_formulation_tab(
+    bundles: dict[str, dict[str, object]],
+    materials: pd.DataFrame,
+    cost: pd.DataFrame,
+    carbon: pd.DataFrame,
+) -> None:
+    st.header("Custom Formulation Builder")
+    st.markdown("Design your own bio-material recipe and run the baseline ML screening models.")
+
+    c1, c2 = st.columns([0.45, 0.55])
+    with c1:
+        application = st.selectbox("Target application", list(APPLICATIONS.keys()), key="cf_app")
+    with c2:
+        subcategory = st.selectbox("Product type", list(APPLICATIONS[application].keys()), key="cf_sub")
+
+    weights = {parameter: (2 if parameter in {"Cost", "Carbon footprint"} else 3) for parameter in APPLICATIONS[application][subcategory]}
+    processing_choices = [
+        "slurry mixing, dehydration, and hot pressing",
+        "dual-screw extrusion and compression molding",
+        "compression molding",
+        "hot pressing",
+        "hand lay-up",
+        "solvent impregnation",
+        "two-roll milling",
+    ]
+    processing = st.selectbox("Processing route", processing_choices, key="cf_proc")
+
+    options = material_options(materials)
+    option_by_id = material_option_map(materials)
+    default_matrix = material_id_from_option(next((option for option in options if "wood pulp" in option.lower()), options[0]))
+    default_additive = material_id_from_option(next((option for option in options if "alkaline lignin" in option.lower()), options[0]))
+    role_choices = ["matrix", "reinforcement", "additive", "coating", "plasticizer"]
+
+    if "cf_components" not in st.session_state:
+        st.session_state.cf_components = [
+            {"role": "matrix", "material_id": default_matrix, "wt_percent": 80.0},
+            {"role": "additive", "material_id": default_additive, "wt_percent": 20.0},
+        ]
+
+    st.markdown("### Composition workbench")
+    components: list[dict[str, object]] = []
+    st.markdown('<div class="workbench-shell">', unsafe_allow_html=True)
+    for idx, component in enumerate(st.session_state.cf_components):
+        cols = st.columns([0.19, 0.49, 0.16, 0.08, 0.08])
+        with cols[0]:
+            role = st.selectbox(
+                "Role",
+                role_choices,
+                index=role_choices.index(component.get("role", "matrix")),
+                key=f"cf_role_{idx}",
+            )
+        with cols[1]:
+            selected_option = option_by_id.get(clean(component.get("material_id")), options[0])
+            material = st.selectbox(
+                "Material",
+                options,
+                index=options.index(selected_option),
+                key=f"cf_material_{idx}",
+            )
+        with cols[2]:
+            wt_percent = st.number_input(
+                "wt%",
+                min_value=0.0,
+                max_value=100.0,
+                value=float(component.get("wt_percent", 0.0)),
+                step=2.5,
+                key=f"cf_wt_{idx}",
+            )
+        with cols[3]:
+            duplicate = st.button("Copy", key=f"cf_copy_{idx}", use_container_width=True)
+        with cols[4]:
+            remove = st.button("Remove", key=f"cf_remove_{idx}", use_container_width=True)
+
+        updated = {"role": role, "material_id": material_id_from_option(material), "wt_percent": float(wt_percent)}
+        st.session_state.cf_components[idx] = updated
+        if duplicate:
+            st.session_state.cf_components.insert(idx + 1, updated.copy())
+            st.rerun()
+        if remove and len(st.session_state.cf_components) > 1:
+            st.session_state.cf_components.pop(idx)
+            st.rerun()
+        if wt_percent > 0:
+            components.append(updated)
+
+    add_cols = st.columns([0.22, 0.22, 0.56])
+    with add_cols[0]:
+        if st.button("Add component", key="cf_add_component", use_container_width=True):
+            st.session_state.cf_components.append(
+                {"role": "reinforcement", "material_id": material_id_from_option(options[0]), "wt_percent": 0.0}
+            )
+            st.rerun()
+    with add_cols[1]:
+        if st.button("Reset formula", key="cf_reset_formula", use_container_width=True):
+            st.session_state.cf_components = [
+                {"role": "matrix", "material_id": default_matrix, "wt_percent": 80.0},
+                {"role": "additive", "material_id": default_additive, "wt_percent": 20.0},
+            ]
+            st.session_state.pop("last_custom_result", None)
+            st.rerun()
+    st.markdown("</div>", unsafe_allow_html=True)
+
+    total_wt = sum(float(item["wt_percent"]) for item in components)
+    recipe = experiment_recipe_items(components, materials)
+    preview = " + ".join(f"{item['wt_percent']} wt% {item['material']}" for item in recipe) or "No positive wt% components yet"
+    ready_checks = [
+        ("Total composition", f"{total_wt:g} wt%", math.isclose(total_wt, 100.0, abs_tol=0.5)),
+        ("Matrix present", "yes" if any(item["role"] == "matrix" for item in components) else "missing", any(item["role"] == "matrix" for item in components)),
+        ("At least two components", str(len(components)), len(components) >= 2),
+        ("Processing route", processing_shortcut(processing), bool(processing)),
+    ]
+
+    preview_col, chart_col = st.columns([0.56, 0.44])
+    with preview_col:
+        st.markdown(
+            f"""
+            <div class="formula-strip">
+                <div class="formula-title">Live formula preview</div>
+                <div class="formula-line">{html.escape(preview)}</div>
+                <div class="formula-process">Processing: {html.escape(processing_shortcut(processing))}</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        st.markdown('<div class="readiness-list">', unsafe_allow_html=True)
+        for label, value, ok in ready_checks:
+            cls = "check-row" if ok else "check-row warn"
+            st.markdown(f'<div class="{cls}"><span>{label}</span><strong>{value}</strong></div>', unsafe_allow_html=True)
+        st.markdown("</div>", unsafe_allow_html=True)
+    with chart_col:
+        st.plotly_chart(composition_donut_chart(recipe), use_container_width=True)
+
+    if st.button("Run custom simulation", type="primary", use_container_width=True):
+        if not math.isclose(total_wt, 100.0, abs_tol=0.5):
+            st.error("Total composition must be 100 wt% before simulation.")
+            return
+        if not any(item["role"] == "matrix" for item in components):
+            st.error("Add at least one matrix component before simulation.")
+            return
+        if len(components) < 2:
+            st.error("Add at least two positive wt% components before simulation.")
+            return
+
+        with st.spinner("Creating synthetic feature row and predicting properties..."):
+            feature_row = synthetic_feature_row(components, processing, application, subcategory, materials)
+            predictions = predict_experiment(feature_row, bundles)
+            estimate = estimate_experiment_cost_carbon(components, cost, carbon)
+            ml_score, contributions = ml_score_from_predictions(predictions, weights)
+            static_score = static_fit_score(float(estimate["cost"]), float(estimate["carbon"]), weights)
+            final_score = 0.85 * ml_score + 0.15 * static_score
+            custom_number = len([c for c in st.session_state.generated_candidates if c.get("source") == "Custom Formulation"]) + 1
+            candidate = pd.Series(
+                {
+                    "formulation_id": f"CUSTOM-{custom_number}",
+                    "formulation_code": f"CUSTOM-{custom_number}",
+                    "material_system": feature_row.get("material_system", "custom formulation"),
+                    "source_paper_id": "CUSTOM",
+                    "source_paper_title": "User-defined custom formulation",
+                    "matched_priorities": ", ".join(weights.keys()),
+                    "matrix_material": feature_row.get("matrix_material", ""),
+                    "reinforcement_material": feature_row.get("reinforcement_material", ""),
+                    "additive_material": feature_row.get("additive_material", ""),
+                    "coating_material": feature_row.get("coating_material", ""),
+                    "plasticizer_material": feature_row.get("plasticizer_material", ""),
+                    "ml_score": ml_score,
+                    "rule_support_score": 0.0,
+                    "cost_carbon_score": static_score,
+                    "final_score": final_score,
+                }
+            )
+            record = candidate_record(candidate, predictions, estimate, "Custom Formulation")
+            record["recipe"] = recipe
+            record["processing"] = processing
+            st.session_state.generated_candidates.append(record)
+            result = {
+                "candidate": candidate,
+                "predictions": predictions,
+                "estimate": estimate,
+                "recipe": recipe,
+                "processing": processing,
+                "application": application,
+                "subcategory": subcategory,
+                "contributions": contributions,
+                "assessment": experiment_fit_assessment(predictions, estimate, application, subcategory),
+            }
+            st.session_state.last_custom_result = result
+
+    if st.session_state.get("last_custom_result"):
+        render_custom_formulation_result(st.session_state.last_custom_result)
+
+
+def compare_tab() -> None:
+    st.header("Compare Candidates")
+    pool = []
+    pool.extend(st.session_state.get("last_recommendations", []))
+    pool.extend(st.session_state.get("generated_candidates", []))
+    pool.extend(st.session_state.get("favorites", []))
+    if not pool:
+        st.info("No candidates available yet. Run Brief Lab or Design Studio first.")
+        return
+
+    labels = [f"{candidate.get('formulation_code', 'N/A')} - {candidate.get('source', 'saved')}" for candidate in pool]
+    selected = st.multiselect("Select up to 5 candidates to compare", labels, max_selections=5)
+    if not selected:
+        return
+    selected_data = [pool[labels.index(label)] for label in selected]
+
+    fig = go.Figure()
+    for candidate in selected_data:
+        preds = candidate.get("predictions")
+        if isinstance(preds, pd.DataFrame) and not preds.empty:
+            radar_df = radar_values(preds, float(candidate.get("cost", np.nan)), float(candidate.get("carbon", np.nan)))
+            fig.add_trace(
+                go.Scatterpolar(
+                    r=radar_df["score"],
+                    theta=radar_df["metric"],
+                    fill="toself",
+                    name=clean(candidate.get("formulation_code")),
+                )
+            )
+    fig.update_layout(polar=dict(radialaxis=dict(visible=True, range=[0, 100])), height=460)
+    st.plotly_chart(fig, use_container_width=True)
+
+    rows = []
+    for candidate in selected_data:
+        preds = candidate.get("predictions")
+        row = {"Candidate": candidate.get("formulation_code", "N/A"), "System": candidate.get("material_system", "N/A")}
+        if isinstance(preds, pd.DataFrame):
+            for prop in ["tensile_strength", "water_absorption", "flexural_strength", "storage_modulus"]:
+                value = prediction_value(preds, prop)
+                row[MODEL_SPECS[prop]["label"]] = "N/A" if value is None else f"{value:.2g}"
+        cost_value = candidate.get("cost", np.nan)
+        carbon_value = candidate.get("carbon", np.nan)
+        row["Est. cost ($/kg)"] = "N/A" if pd.isna(cost_value) else f"{float(cost_value):.2f}"
+        row["Est. carbon (kgCO2e/kg)"] = "N/A" if pd.isna(carbon_value) else f"{float(carbon_value):.2f}"
+        rows.append(row)
+    st.subheader("Property scorecard")
+    st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+
+
+def summarize_extracted_formulations(formulations: pd.DataFrame, paper_title: str) -> pd.DataFrame:
+    if formulations.empty or not paper_title:
+        return pd.DataFrame()
+    subset = formulations[formulations["source_paper_title"].fillna("") == paper_title].copy()
+    if subset.empty:
+        return pd.DataFrame()
+
+    rows = []
+    for formulation_id, group in subset.groupby("formulation_id", sort=True):
+        first = group.iloc[0]
+        properties = []
+        for _, item in group.iterrows():
+            value = clean(item.get("measured_property_value"))
+            unit = clean(item.get("measured_property_unit"))
+            prop = clean(item.get("measured_property_name"))
+            if prop:
+                properties.append(f"{prop}: {value} {unit}".strip())
+        rows.append(
+            {
+                "formulation_id": formulation_id,
+                "code": clean(first.get("formulation_code")),
+                "material_system": clean(first.get("material_system")),
+                "matrix": clean(first.get("matrix_material")),
+                "reinforcement": clean(first.get("reinforcement_material")),
+                "additive": clean(first.get("additive_material")),
+                "coating": clean(first.get("coating_material")),
+                "plasticizer": clean(first.get("plasticizer_material")),
+                "processing": clean(first.get("processing_method")),
+                "extracted_properties": "; ".join(properties),
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def render_research_source_library(formulations: pd.DataFrame) -> None:
+    sources = load_research_source_table()
+    expanded = bool(st.session_state.pop("show_research_sources", False)) if "show_research_sources" in st.session_state else False
+    st.subheader("Research source library")
+    if expanded:
+        st.success("Research source table is shown below. The access/download column is hidden.")
+    if sources.empty:
+        st.info("No readable research source table found.")
+        return
+
+    display_cols = [
+        "Paper Title",
+        "Authors",
+        "Published Date",
+        "DOI",
+        "Source Link",
+        "Target Application",
+        "Material System",
+        "Available Inputs",
+        "Available Outputs",
+        "Has Extractable Table",
+        "Number Of Possible Rows",
+        "Summary",
+        "Notes",
+    ]
+    display_cols = [col for col in display_cols if col in sources.columns]
+    table = sources[display_cols].copy()
+    table["extracted_formulations"] = table["Paper Title"].map(
+        lambda title: int(formulations[formulations["source_paper_title"].fillna("") == title]["formulation_id"].nunique())
+    )
+    table["extracted_material_systems"] = table["Paper Title"].map(
+        lambda title: "; ".join(
+            formulations[formulations["source_paper_title"].fillna("") == title]["material_system"]
+            .dropna()
+            .drop_duplicates()
+            .head(6)
+            .astype(str)
+            .tolist()
+        )
+    )
+
+    st.caption("Loaded from the readable Elicit table. The access/download column is hidden; extracted formulation details come from formulation_dataset.csv.")
+    st.dataframe(table, hide_index=True, use_container_width=True)
+
+    titles = table["Paper Title"].tolist()
+    selected_title = st.selectbox("Inspect extracted formulations from a paper", titles, key="research_source_detail")
+    selected = sources[sources["Paper Title"] == selected_title].iloc[0]
+    link = clean(selected.get("DOI")) or clean(selected.get("Source Link"))
+    if link:
+        st.markdown(f"**DOI / source:** {link}")
+    if clean(selected.get("Summary")):
+        st.write(clean(selected.get("Summary")))
+
+    extracted = summarize_extracted_formulations(formulations, selected_title)
+    if extracted.empty:
+        st.warning("No formulation rows from this paper are currently present in formulation_dataset.csv.")
+    else:
+        st.markdown("#### Extracted formulation and material rows")
+        st.dataframe(extracted, hide_index=True, use_container_width=True)
+
+
+def evidence_explorer(formulations: pd.DataFrame, materials: pd.DataFrame, bundles: dict[str, dict[str, object]]) -> None:
+    st.header("Evidence Explorer")
+    render_research_source_library(formulations)
+    st.markdown("---")
+
+    all_ids = sorted(formulations["formulation_id"].dropna().unique().tolist())
+    selected_id = st.selectbox("Choose a formulation to explore", all_ids)
+    subset = formulations[formulations["formulation_id"] == selected_id].copy()
+    if subset.empty:
+        st.info("No evidence rows found for that formulation.")
+        return
+
+    st.write(f"### Formulation {selected_id}")
+    base_cols = [
+        "source_paper_id",
+        "source_paper_title",
+        "material_system",
+        "matrix_material",
+        "reinforcement_material",
+        "additive_material",
+        "coating_material",
+    ]
+    available_base = [col for col in base_cols if col in subset.columns]
+    st.dataframe(subset[available_base].head(1), hide_index=True, use_container_width=True)
+    evidence_cols = ["measured_property_name", "measured_property_value", "measured_property_unit", "test_standard", "confidence_level", "notes"]
+    st.dataframe(subset[[col for col in evidence_cols if col in subset.columns]], hide_index=True, use_container_width=True)
+
+    st.write("#### Most similar formulations in the current database")
+    domain = clean(subset.iloc[0].get("application_domain"))
+    similar = formulations[(formulations["application_domain"] == domain) & (formulations["formulation_id"] != selected_id)]
+    if similar.empty:
+        similar = formulations[formulations["formulation_id"] != selected_id]
+    similar = similar.drop_duplicates("formulation_id").head(5)
+    st.dataframe(
+        similar[["formulation_id", "material_system", "measured_property_name", "measured_property_value"]],
+        hide_index=True,
+        use_container_width=True,
+    )
+
+
+def generate_pdf_report(
+    recommendation: dict[str, object],
+    predictions: pd.DataFrame,
+    cost_est: float,
+    carbon_est: float,
+    recipe: list[dict[str, str]],
+    processing: str,
+) -> Path:
+    if FPDF is None:
+        raise RuntimeError("fpdf2 is not installed. Run pip install -r requirements.txt and restart Streamlit.")
+
+    report_path = DATA_DIR / "report.pdf"
+    pdf = FPDF()
+    pdf.add_page()
+    pdf.set_font("Helvetica", "B", 16)
+    pdf.cell(0, 10, "BioMaterial Screening Report", new_x="LMARGIN", new_y="NEXT", align="C")
+    pdf.set_font("Helvetica", "", 11)
+    pdf.cell(0, 8, f"Candidate: {recommendation.get('formulation_code', 'N/A')}", new_x="LMARGIN", new_y="NEXT")
+    pdf.cell(0, 8, f"Material system: {recommendation.get('material_system', 'N/A')}", new_x="LMARGIN", new_y="NEXT")
+    pdf.cell(0, 8, f"Estimated cost: {'N/A' if pd.isna(cost_est) else f'${cost_est:.2f}/kg'}", new_x="LMARGIN", new_y="NEXT")
+    pdf.cell(0, 8, f"Estimated carbon: {'N/A' if pd.isna(carbon_est) else f'{carbon_est:.2f} kgCO2e/kg'}", new_x="LMARGIN", new_y="NEXT")
+    pdf.cell(0, 8, f"Processing: {processing}", new_x="LMARGIN", new_y="NEXT")
+
+    pdf.set_font("Helvetica", "B", 13)
+    pdf.cell(0, 10, "Recipe", new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font("Helvetica", "", 10)
+    for item in recipe:
+        pdf.multi_cell(0, 7, f"{item['role']}: {item['material']} - {item['wt_percent']} wt%")
+
+    pdf.set_font("Helvetica", "B", 13)
+    pdf.cell(0, 10, "Predicted Properties", new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font("Helvetica", "", 10)
+    for _, row in predictions.dropna(subset=["prediction"]).iterrows():
+        pdf.multi_cell(0, 7, f"{row['label']}: {float(row['prediction']):.2f} {row['unit']} ({row['trust']})")
+
+    pdf.set_font("Helvetica", "I", 9)
+    pdf.multi_cell(0, 7, "Disclaimer: This is an ML screening estimate, not a certified material qualification.")
+    pdf.output(str(report_path))
+    return report_path
+
+
+def reports_tab(bundles: dict[str, dict[str, object]], materials: pd.DataFrame) -> None:
+    st.header("Reports")
+    recommendations = st.session_state.get("last_recommendations", [])
+    if not recommendations:
+        st.info("No recommendation available. Run Brief Lab first.")
+        return
+
+    top = recommendations[0]
+    st.write(f"Top candidate: **{top.get('formulation_code', 'N/A')}**")
+    predictions = top.get("predictions")
+    if not isinstance(predictions, pd.DataFrame):
+        predictions = st.session_state.get("last_predictions", pd.DataFrame())
+    recipe, processing_label, _ = formulation_recipe(pd.Series(top), bundles, materials)
+    cost_est = float(top.get("cost", top.get("estimated_cost_usd_kg", np.nan)))
+    carbon_est = float(top.get("carbon", top.get("estimated_carbon_kgco2e_kg", np.nan)))
+
+    if st.button("Generate PDF report", type="primary"):
+        try:
+            report_file = generate_pdf_report(top, predictions, cost_est, carbon_est, recipe, processing_label)
+        except RuntimeError as exc:
+            st.error(str(exc))
+            return
+        with report_file.open("rb") as handle:
+            st.download_button("Download report", handle, file_name="biomaterial_report.pdf", mime="application/pdf")
+
+
 def main() -> None:
     st.set_page_config(page_title=APP_TITLE, page_icon="MS", layout="wide")
     inject_css()
     formulations, materials, cost, carbon = load_static_tables()
     bundles = load_or_train_models()
 
+    for key, default in {
+        "favorites": [],
+        "last_recommendations": [],
+        "generated_candidates": [],
+        "last_predictions": None,
+        "last_estimate": None,
+        "last_weights": {},
+        "last_custom_result": None,
+    }.items():
+        if key not in st.session_state:
+            st.session_state[key] = default
+
     render_header()
     with st.sidebar:
+        st.title("BioMaterial Co-Pilot")
+        st.markdown("### Quick tools")
+        if st.button("Save top to favorites", use_container_width=True):
+            if st.session_state.last_recommendations:
+                fav = st.session_state.last_recommendations[0]
+                exists = any(item.get("formulation_code") == fav.get("formulation_code") for item in st.session_state.favorites)
+                if not exists:
+                    st.session_state.favorites.append(fav)
+                    st.success("Saved to favorites.")
+                else:
+                    st.info("Already in favorites.")
+            else:
+                st.warning("No candidate to save yet.")
+        st.markdown("---")
         st.markdown("### System status")
-        st.metric("Research papers", 9)
+        st.metric("Research papers", formulations["source_paper_id"].nunique())
+        if st.button("View research papers", use_container_width=True):
+            st.session_state.show_research_sources = True
+            st.info("Open Evidence Explorer to see the paper table and extracted formulation rows.")
         st.metric("Formulation rows", len(formulations))
         st.metric("Material records", len(materials))
         st.metric("ML property models", len(bundles))
@@ -2303,285 +3226,33 @@ def main() -> None:
         else:
             st.caption("AI interpretation uses local fallback until openai_key.txt is added.")
 
-    st.markdown('<div class="section-label">Workflow</div>', unsafe_allow_html=True)
-    flow = st.radio(
-        "Choose input style",
-        ["Natural brief", "Guided controls", "Experiment mode"],
-        horizontal=True,
-        label_visibility="collapsed",
+    tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(
+        ["Brief Lab", "Custom Formulation", "Design Studio", "Compare", "Evidence Explorer", "Reports"]
     )
 
-    parsed: dict[str, object] | None = None
-    if flow == "Natural brief":
-        parsed, run = render_brief_input()
-    elif flow == "Guided controls":
-        application, subcategory, weights, run = render_guided_input()
-    else:
-        application, subcategory, weights, experiment_components, experiment_processing, run = render_experiment_input(materials)
+    with tab1:
+        st.header("Brief Lab - Natural Language Material Screening")
+        confirmed, run = show_brief_input()
+        if run and confirmed:
+            with st.spinner("Screening bio-material candidates..."):
+                run_brief_lab_screen(confirmed, formulations, materials, bundles, cost, carbon)
+        elif st.session_state.last_recommendations:
+            st.info("Last recommendation is available in Compare and Reports. Generate again to refresh it.")
 
-    if not run:
-        st.info(
-            "Use Natural brief for a quick product requirement, or Guided controls when you want explicit application and priority sliders."
-        )
-        return
+    with tab2:
+        custom_formulation_tab(bundles, materials, cost, carbon)
 
-    if flow == "Natural brief":
-        assert parsed is not None
-        if not parsed.get("valid"):
-            st.warning(str(parsed.get("message")))
-            return
+    with tab3:
+        design_studio(bundles, formulations, materials, cost, carbon)
 
-        application = str(parsed["application"])
-        subcategory = str(parsed["subcategory"])
-        weights = dict(parsed["weights"])
-        with st.expander("Requirement interpretation", expanded=False):
-            st.write(f"**Application:** {application}")
-            st.write(f"**Product type:** {subcategory}")
-            st.write(f"**Detected needs:** {', '.join(parsed.get('requirements', []))}")
-            assumptions = parsed.get("default_assumptions", [])
-            if assumptions:
-                st.caption(f"Default assumptions used: {', '.join(assumptions)}")
+    with tab4:
+        compare_tab()
 
-    if flow == "Experiment mode":
-        if not experiment_components:
-            st.warning("Add at least one material with wt% above 0.")
-            return
-        feature_row = synthetic_feature_row(experiment_components, experiment_processing, application, subcategory, materials)
-        predictions = predict_experiment(feature_row, bundles)
-        estimate = estimate_experiment_cost_carbon(experiment_components, cost, carbon)
-        ml_score, contributions = ml_score_from_predictions(predictions, weights)
-        static_score = static_fit_score(float(estimate["cost"]), float(estimate["carbon"]), weights)
-        top = pd.Series(
-            {
-                "formulation_id": "EXP001",
-                "formulation_code": "CUSTOM-EXP",
-                "material_system": feature_row.get("material_system", "custom formulation"),
-                "source_paper_id": "EXPERIMENT",
-                "source_paper_title": "User-defined experiment mode formulation",
-                "matched_priorities": ", ".join(weights.keys()),
-                "matrix_material": feature_row.get("matrix_material", ""),
-                "reinforcement_material": feature_row.get("reinforcement_material", ""),
-                "additive_material": feature_row.get("additive_material", ""),
-                "coating_material": feature_row.get("coating_material", ""),
-                "ml_score": ml_score,
-                "rule_support_score": 0.0,
-                "cost_carbon_score": static_score,
-                "final_score": 0.85 * ml_score + 0.15 * static_score,
-            }
-        )
-        recipe = experiment_recipe_items(experiment_components, materials)
-        processing_label = processing_shortcut(experiment_processing)
-        radar_df = radar_values(predictions, estimate["cost"], estimate["carbon"])
-        assessment = experiment_fit_assessment(predictions, estimate, application, subcategory)
+    with tab5:
+        evidence_explorer(formulations, materials, bundles)
 
-        st.markdown('<div class="section-label">Experiment report</div>', unsafe_allow_html=True)
-        st.subheader(f"{top['formulation_code']} · {top['material_system']}")
-        st.caption(f"{application} / {subcategory} · custom user-defined formulation")
-        st.info(
-            "Experiment mode runs the same baseline ML property models on your custom composition. "
-            "There is no direct paper evidence score for this formulation unless you later validate it experimentally."
-        )
-        render_experiment_verdict(assessment)
-        render_decision_strip(top, predictions, estimate)
-
-        recipe_col, metrics_col = st.columns([0.58, 0.42])
-        with recipe_col:
-            render_recipe_card(recipe, processing_label, experiment_processing)
-        with metrics_col:
-            st.markdown("### Experiment summary")
-            m1, m2 = st.columns(2)
-            m1.metric("ML estimate score", f"{top['final_score']:.1f}/100")
-            m2.metric("ML coverage", f"{predictions['prediction'].notna().sum()}/6")
-            m3, m4 = st.columns(2)
-            m3.metric("Cost estimate", "N/A" if pd.isna(estimate["cost"]) else f"${estimate['cost']:.2f}/kg")
-            m4.metric("Carbon estimate", "N/A" if pd.isna(estimate["carbon"]) else f"{estimate['carbon']:.2f} kgCO2e/kg")
-            interpretation = openai_interpretation(openai_key, top, predictions, estimate, recipe) if openai_key else ""
-            render_advisor_panel(interpretation or local_interpretation(top, predictions, estimate, recipe))
-
-        left, right = st.columns([0.38, 0.62])
-        with left:
-            st.markdown("### Experiment assumptions")
-            st.write("This is a synthetic formulation entered by the user.")
-            st.write("**Evidence status:** no direct research-row match")
-            st.write(f"**Fit assessment:** {assessment['fit']}")
-            st.write(f"**Best-use direction:** {assessment['best_use']}")
-            st.write("**Suggested validation tests**")
-            st.write(tests_for_priorities(weights))
-            st.write("**Prototype caution**")
-            st.write("Use this as a screening direction. The model is trained from the initial 9-paper dataset and should be validated with coupon tests.")
-        with right:
-            st.markdown("### ML-based property prediction")
-            pred_display = predictions.copy()
-            pred_display["prediction"] = pred_display["prediction"].map(lambda x: "" if pd.isna(x) else f"{x:.3g}")
-            st.dataframe(
-                pred_display[["label", "prediction", "unit", "trust", "model_source"]],
-                hide_index=True,
-                use_container_width=True,
-            )
-
-        v1, v2 = st.columns([0.48, 0.52])
-        with v1:
-            st.markdown("### Performance spider")
-            st.plotly_chart(radar_chart(radar_df), use_container_width=True)
-        with v2:
-            st.markdown("### Predicted property bars")
-            st.plotly_chart(property_bar_chart(predictions), use_container_width=True)
-
-        s1, s2 = st.columns([0.42, 0.58])
-        with s1:
-            st.markdown("### Score breakdown")
-            st.plotly_chart(score_breakdown_chart(top), use_container_width=True)
-        with s2:
-            st.markdown("### Requirement influence")
-            st.plotly_chart(priority_contribution_chart(contributions), use_container_width=True)
-
-        f1, f2 = st.columns([0.48, 0.52])
-        with f1:
-            st.markdown("### Fit / not-fit matrix")
-            st.dataframe(fit_matrix(predictions, estimate), hide_index=True, use_container_width=True)
-        with f2:
-            st.markdown("### Suggested next experiments")
-            st.dataframe(suggested_experiment_variants(recipe, predictions), hide_index=True, use_container_width=True)
-
-        c1, c2 = st.columns([0.45, 0.55])
-        with c1:
-            st.markdown("### Cost and carbon")
-            st.plotly_chart(cost_carbon_chart(estimate["cost"], estimate["carbon"]), use_container_width=True)
-            st.caption(str(estimate["coverage"]))
-        with c2:
-            st.markdown("### Entered composition")
-            st.dataframe(pd.DataFrame(recipe), hide_index=True, use_container_width=True)
-        return
-
-    candidates = build_candidates(formulations, application, weights)
-    if candidates.empty:
-        st.warning("No candidate formulations found.")
-        return
-
-    ranked, prediction_map, estimate_map, contribution_map = rank_candidates_ml_led(candidates, bundles, cost, carbon, weights)
-    candidates = ranked.head(8).reset_index(drop=True)
-    top = candidates.iloc[0]
-    top_id = clean(top.get("formulation_id"))
-    predictions = prediction_map[top_id]
-    estimate = estimate_map[top_id]
-    contributions = contribution_map[top_id]
-    recipe, processing_label, processing_detail = formulation_recipe(top, bundles, materials)
-    radar_df = radar_values(predictions, estimate["cost"], estimate["carbon"])
-
-    st.markdown('<div class="section-label">Recommended candidate</div>', unsafe_allow_html=True)
-    st.subheader(f"{top['formulation_code']} · {top['material_system']}")
-    st.caption(f"{application} / {subcategory} · nearest evidence: {top['source_paper_id']}")
-    st.info(recommendation_basis_text(predictions))
-    st.caption(requirement_response_summary(candidates, contributions))
-    render_decision_strip(top, predictions, estimate)
-
-    recipe_col, metrics_col = st.columns([0.58, 0.42])
-    with recipe_col:
-        render_recipe_card(recipe, processing_label, processing_detail)
-    with metrics_col:
-        st.markdown("### Simulation summary")
-        m1, m2 = st.columns(2)
-        m1.metric("ML-led score", f"{top['final_score']:.1f}/100")
-        m2.metric("ML coverage", f"{predictions['prediction'].notna().sum()}/6")
-        m3, m4 = st.columns(2)
-        m3.metric("Cost estimate", "N/A" if pd.isna(estimate["cost"]) else f"${estimate['cost']:.2f}/kg")
-        m4.metric("Carbon estimate", "N/A" if pd.isna(estimate["carbon"]) else f"{estimate['carbon']:.2f} kgCO2e/kg")
-
-        interpretation = openai_interpretation(openai_key, top, predictions, estimate, recipe) if openai_key else ""
-        render_advisor_panel(interpretation or local_interpretation(top, predictions, estimate, recipe))
-
-    left, right = st.columns([0.38, 0.62])
-    with left:
-        st.markdown("### Rule-based evidence support")
-        st.write("Side-check from extracted formulation/property rows; useful for scientific traceability.")
-        st.metric("Evidence support", f"{top['rule_support_score']:.1f}/100")
-        st.write(f"**Matched priorities:** {clean(top.get('matched_priorities')) or 'Application/material evidence only'}")
-        st.write(f"**Matrix:** {clean(top.get('matrix_material')) or 'Not stated'}")
-        st.write(f"**Reinforcement:** {clean(top.get('reinforcement_material')) or 'Not stated'}")
-        add_text = "; ".join(v for v in [clean(top.get("additive_material")), clean(top.get("coating_material"))] if v)
-        st.write(f"**Additive / coating:** {add_text or 'Not stated'}")
-        st.write("**Nearest research evidence**")
-        st.write(clean(top.get("source_paper_title")))
-        st.write("**Trade-off explanation**")
-        st.write(tradeoff_text(top, estimate))
-        st.write("**Suggested validation tests**")
-        st.write(tests_for_priorities(weights))
-
-    with right:
-        st.markdown("### ML-based property prediction")
-        st.write("Main demo output from six baseline regression models.")
-        st.warning(
-            "Predictions are baseline screening estimates from the initial 9-paper dataset. "
-            "They compare candidate directions, not final material qualification."
-        )
-        pred_display = predictions.copy()
-        pred_display["prediction"] = pred_display["prediction"].map(lambda x: "" if pd.isna(x) else f"{x:.3g}")
-        st.dataframe(
-            pred_display[["label", "prediction", "unit", "trust", "model_source"]],
-            hide_index=True,
-            use_container_width=True,
-        )
-
-    v1, v2 = st.columns([0.48, 0.52])
-    with v1:
-        st.markdown("### Performance spider")
-        st.plotly_chart(radar_chart(radar_df), use_container_width=True)
-    with v2:
-        st.markdown("### Predicted property bars")
-        st.plotly_chart(property_bar_chart(predictions), use_container_width=True)
-
-    s1, s2 = st.columns([0.42, 0.58])
-    with s1:
-        st.markdown("### Score breakdown")
-        st.plotly_chart(score_breakdown_chart(top), use_container_width=True)
-    with s2:
-        st.markdown("### What-if priority influence")
-        st.plotly_chart(priority_contribution_chart(contributions), use_container_width=True)
-
-    c3, c4 = st.columns([0.45, 0.55])
-    with c3:
-        st.markdown("### Cost and carbon")
-        st.plotly_chart(cost_carbon_chart(estimate["cost"], estimate["carbon"]), use_container_width=True)
-        st.caption(str(estimate["coverage"]))
-    with c4:
-        st.markdown("### Top candidates map")
-        st.plotly_chart(candidate_scatter_chart(candidates), use_container_width=True)
-
-    st.markdown("### Alternative candidates")
-    st.dataframe(
-        candidates[
-            [
-                "formulation_id",
-                "formulation_code",
-                "material_system",
-                "final_score",
-                "ml_score",
-                "rule_support_score",
-                "estimated_cost_usd_kg",
-                "estimated_carbon_kgco2e_kg",
-                "matched_priorities",
-            ]
-        ],
-        hide_index=True,
-        use_container_width=True,
-    )
-
-    with st.expander("Research evidence rows for selected candidate"):
-        evidence = formulations[formulations["formulation_id"] == top["formulation_id"]].copy()
-        st.dataframe(
-            evidence[
-                [
-                    "measured_property_name",
-                    "measured_property_value",
-                    "measured_property_unit",
-                    "test_standard",
-                    "confidence_level",
-                    "notes",
-                ]
-            ],
-            hide_index=True,
-            use_container_width=True,
-        )
+    with tab6:
+        reports_tab(bundles, materials)
 
 
 if __name__ == "__main__":
